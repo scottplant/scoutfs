@@ -26,6 +26,7 @@
 	EXPAND_COUNTER(block_cache_alloc_failure)		\
 	EXPAND_COUNTER(block_cache_alloc_page_order)		\
 	EXPAND_COUNTER(block_cache_alloc_virt)			\
+	EXPAND_COUNTER(block_cache_cap_trim)			\
 	EXPAND_COUNTER(block_cache_end_io_error)		\
 	EXPAND_COUNTER(block_cache_isolate_removed)		\
 	EXPAND_COUNTER(block_cache_isolate_rotate)		\
