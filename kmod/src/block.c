@@ -23,6 +23,7 @@
 #include <linux/random.h>
 #include <linux/sched/mm.h>
 #include <linux/list_lru.h>
+#include <linux/memcontrol.h>
 #include <linux/stacktrace.h>
 
 #include "format.h"
@@ -34,6 +35,7 @@
 #include "alloc.h"
 #include "triggers.h"
 #include "util.h"
+#include "options.h"
 
 /*
  * The scoutfs block cache manages metadata blocks that can be larger
@@ -52,6 +54,9 @@ struct block_info {
 	KC_DEFINE_SHRINKER(shrinker);
 	struct work_struct free_work;
 	struct llist_head free_llist;
+	u64 cap_bytes;			/* 0: no cap on the block cache */
+	atomic64_t cached_bytes;	/* bytes of root-owned blocks, including those being freed */
+	struct delayed_work trim_dwork;
 };
 
 #define DECLARE_BLOCK_INFO(sb, name) \
@@ -67,6 +72,7 @@ enum block_status_bits {
 	BLOCK_BIT_VIRT,		/* mapped virt allocation */
 	BLOCK_BIT_CRC_VALID,	/* crc has been verified */
 	BLOCK_BIT_ACCESSED,	/* seen by lookup since last lru add/walk */
+	BLOCK_BIT_CAP_COUNTED,	/* root-owned, counted in cached_bytes for the cap */
 };
 
 struct block_private {
@@ -113,6 +119,21 @@ static noinline void save_block_stack(struct block_private *bp)
 static void print_block_stack(struct block_private *bp)
 {
 	stack_trace_print(bp->stack, bp->stack_len, 1);
+}
+
+/*
+ * True if the calling task is in the root memory cgroup.  Kernel threads
+ * such as scoutfs workers run in the root cgroup, and their blocks go on the
+ * root lru list.
+ */
+static bool block_root_owned(void)
+{
+	bool root;
+
+	rcu_read_lock();
+	root = !task_css(current, memory_cgrp_id)->parent;
+	rcu_read_unlock();
+	return root;
 }
 
 static noinline struct block_private *block_alloc(struct super_block *sb, u64 blkno)
@@ -194,6 +215,19 @@ static noinline struct block_private *block_alloc(struct super_block *sb, u64 bl
 	TRACE_BLOCK(allocate, bp);
 	save_block_stack(bp);
 
+	/*
+	 * Only root-owned blocks count toward the cap.  Their lru lives on the
+	 * root list, which is the only list the trim walks.  Blocks charged to
+	 * a non-root cgroup are limited by that cgroup's memory controls.
+	 */
+	if (block_root_owned()) {
+		set_bit(BLOCK_BIT_CAP_COUNTED, &bp->bits);
+		scoutfs_inc_counter(sb, block_cache_cap_alloc);
+		atomic64_add(SCOUTFS_BLOCK_LG_SIZE, &binf->cached_bytes);
+		if (binf->cap_bytes && atomic64_read(&binf->cached_bytes) > binf->cap_bytes)
+			mod_delayed_work(system_wq, &binf->trim_dwork, 0);
+	}
+
 out:
 	if (!bp)
 		scoutfs_inc_counter(sb, block_cache_alloc_failure);
@@ -203,6 +237,10 @@ out:
 static void block_free(struct super_block *sb, struct block_private *bp)
 {
 	scoutfs_inc_counter(sb, block_cache_free);
+	if (test_bit(BLOCK_BIT_CAP_COUNTED, &bp->bits)) {
+		scoutfs_inc_counter(sb, block_cache_cap_free);
+		atomic64_sub(SCOUTFS_BLOCK_LG_SIZE, &SCOUTFS_SB(sb)->block_info->cached_bytes);
+	}
 
 	TRACE_BLOCK(free, bp);
 
@@ -1167,6 +1205,55 @@ static unsigned long block_scan_objects(struct shrinker *shrink, struct shrink_c
 	return freed;
 }
 
+/*
+ * Evict blocks from the lru until the cache is back under its cap.  Evicted
+ * blocks are freed later, so the byte count only drops after this returns;
+ * the loop works from the excess it started with.  Blocks that are dirty or
+ * referenced can't be evicted yet, so re-arm until the cache is under the
+ * cap, backing off when a pass makes no progress.
+ */
+static void block_trim_work(struct work_struct *work)
+{
+	struct block_info *binf = container_of(to_delayed_work(work), struct block_info, trim_dwork);
+	struct super_block *sb = binf->sb;
+	struct shrink_control sc = { .gfp_mask = GFP_NOFS };
+	s64 need;
+	unsigned long freed = 0;
+	unsigned long total = 0;
+	int empty = 0;
+
+	/* teardown clears lru_ready before cancelling us, so don't requeue */
+	if (!smp_load_acquire(&binf->lru_ready))
+		return;
+	need = atomic64_read(&binf->cached_bytes) - (s64)binf->cap_bytes;
+
+	while (need > 0) {
+		int nid;
+
+		sc.nr_to_scan = clamp_t(s64, need / SCOUTFS_BLOCK_LG_SIZE, 1, 4096);
+		freed = 0;
+		/* the lru is per node; scan every node that has memory */
+		for_each_node_state(nid, N_NORMAL_MEMORY) {
+			sc.nid = nid;
+			freed += block_scan_objects(&binf->shrinker, &sc);
+		}
+		/* accessed blocks get a second chance, so allow two passes before giving up */
+		if (!freed) {
+			if (++empty >= 2)
+				break;
+			continue;
+		}
+		empty = 0;
+		total += freed;
+		scoutfs_add_counter(sb, block_cache_cap_trim, freed);
+		need -= (s64)freed * SCOUTFS_BLOCK_LG_SIZE;
+		cond_resched();
+	}
+
+	if (atomic64_read(&binf->cached_bytes) > (s64)binf->cap_bytes)
+		schedule_delayed_work(&binf->trim_dwork, msecs_to_jiffies(total ? 100 : 1000));
+}
+
 static enum lru_status dump_lru_block(struct list_head *item, struct list_lru_one *list,
 					 void *cb_arg)
 {
@@ -1323,7 +1410,15 @@ int scoutfs_block_setup(struct super_block *sb)
 	binf->sb = sb;
 	init_waitqueue_head(&binf->waitq);
 	INIT_WORK(&binf->free_work, block_free_work);
+	INIT_DELAYED_WORK(&binf->trim_dwork, block_trim_work);
 	init_llist_head(&binf->free_llist);
+	atomic64_set(&binf->cached_bytes, 0);
+	{
+		struct scoutfs_mount_options opts;
+
+		scoutfs_options_read(sb, &opts);
+		binf->cap_bytes = opts.block_cache_max_mb << 20;
+	}
 
 	binf->bp_cache = kmem_cache_create("scoutfs-block-" SCSBF, sizeof(struct block_private),
 					   0, 0, NULL);
@@ -1376,6 +1471,8 @@ void scoutfs_block_destroy(struct super_block *sb)
 
 	if (binf) {
 		KC_UNREGISTER_SHRINKER(&binf->shrinker);
+		smp_store_release(&binf->lru_ready, false);
+		cancel_delayed_work_sync(&binf->trim_dwork);
 		block_shrink_all(sb);
 		flush_work(&binf->free_work);
 		rhashtable_destroy(&binf->ht);

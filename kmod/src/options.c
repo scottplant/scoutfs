@@ -31,6 +31,7 @@
 
 enum {
 	Opt_acl,
+	Opt_block_cache_max_mb,
 	Opt_server_data_fill_target,
 	Opt_data_prealloc_blocks,
 	Opt_data_prealloc_contig_only,
@@ -48,6 +49,7 @@ enum {
 
 static const match_table_t tokens = {
 	{Opt_acl, "acl"},
+	{Opt_block_cache_max_mb, "block_cache_max_mb=%s"},
 	{Opt_server_data_fill_target, "server_data_fill_target=%s"},
 	{Opt_data_prealloc_blocks, "data_prealloc_blocks=%s"},
 	{Opt_data_prealloc_contig_only, "data_prealloc_contig_only=%s"},
@@ -145,6 +147,7 @@ static void init_default_options(struct scoutfs_mount_options *opts)
 	memset(opts, 0, sizeof(*opts));
 
 	opts->server_data_fill_target = SCOUTFS_SERVER_DATA_FILL_TARGET_DEFAULT;
+	opts->block_cache_max_mb = 0;
 	opts->data_prealloc_blocks = SCOUTFS_DATA_PREALLOC_DEFAULT_BLOCKS;
 	opts->data_prealloc_contig_only = 1;
 	opts->ino_alloc_per_lock = SCOUTFS_LOCK_INODE_GROUP_NR;
@@ -253,6 +256,15 @@ static int parse_options(struct super_block *sb, char *options, struct scoutfs_m
 
 		case Opt_acl:
 			sb->s_flags |= SB_POSIXACL;
+			break;
+
+		case Opt_block_cache_max_mb:
+			ret = match_u64(args, &nr64);
+			if (ret < 0 || (nr64 && nr64 < 64)) {
+				scoutfs_err(sb, "invalid block_cache_max_mb option, must be 0 (no cap) or at least 64");
+				return -EINVAL;
+			}
+			opts->block_cache_max_mb = nr64;
 			break;
 
 		case Opt_server_data_fill_target:
@@ -459,6 +471,7 @@ int scoutfs_options_show(struct seq_file *seq, struct dentry *root)
 
 	if (is_acl)
 		seq_puts(seq, ",acl");
+	seq_printf(seq, ",block_cache_max_mb=%llu", opts.block_cache_max_mb);
 	seq_printf(seq, ",server_data_fill_target=%llu", opts.server_data_fill_target);
 	seq_printf(seq, ",data_prealloc_blocks=%llu", opts.data_prealloc_blocks);
 	seq_printf(seq, ",data_prealloc_contig_only=%u", opts.data_prealloc_contig_only);

@@ -6,6 +6,7 @@
 #include "format.h"
 
 struct scoutfs_mount_options {
+	u64 block_cache_max_mb;
 	u64 data_prealloc_blocks;
 	bool data_prealloc_contig_only;
 	unsigned int ino_alloc_per_lock;
